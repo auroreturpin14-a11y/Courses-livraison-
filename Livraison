@@ -1,0 +1,162 @@
+{
+  "name": "uber-courses-backend",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.0",
+    "body-parser": "^1.20.2",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.0",
+    "sqlite3": "^5.1.6",
+    "knex": "^2.5.1"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+}
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+const knex = require('knex');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+const db = knex({
+  client: 'sqlite3',
+  connection: {
+    filename: './data.db'
+  },
+  useNullAsDefault: true
+});
+
+const JWT_SECRET = 'change_me_very_secret';
+
+// --- init tables (simple) ---
+async function init() {
+  if (!(await db.schema.hasTable('users'))) {
+    await db.schema.createTable('users', t => {
+      t.increments('id').primary();
+      t.string('name');
+      t.string('email').unique();
+      t.string('phone');
+      t.string('password_hash');
+      t.string('role'); // client | courier | admin
+      t.timestamps(true, true);
+    });
+  }
+  if (!(await db.schema.hasTable('shops'))) {
+    await db.schema.createTable('shops', t => {
+      t.increments('id').primary();
+      t.string('name');
+      t.string('address');
+      t.float('lat');
+      t.float('lon');
+      t.timestamps(true,true);
+    });
+  }
+  if (!(await db.schema.hasTable('orders'))) {
+    await db.schema.createTable('orders', t => {
+      t.increments('id').primary();
+      t.integer('client_id');
+      t.integer('shop_id');
+      t.text('items'); // json string
+      t.float('total_price').defaultTo(0);
+      t.string('status').defaultTo('new'); // new, accepted, picking, in_transit, delivered, cancelled
+      t.datetime('scheduled_at');
+      t.timestamps(true,true);
+    });
+  }
+}
+init();
+
+// --- helpers ---
+function authMiddleware(req,res,next){
+  const h = req.headers.authorization;
+  if(!h) return res.status(401).send({error: 'missing token'});
+  const token = h.replace('Bearer ', '');
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    req.user = payload;
+    next();
+  } catch(e) {
+    res.status(401).send({error: 'invalid token'});
+  }
+}
+
+// --- routes ---
+app.post('/api/auth/register', async (req,res) => {
+  const {name,email,phone,password,role='client'} = req.body;
+  if(!email||!password) return res.status(400).send({error:'email & password required'});
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const [id] = await db('users').insert({
+      name, email, phone, password_hash: hash, role
+    });
+    const token = jwt.sign({id, role}, JWT_SECRET, {expiresIn: '7d'});
+    res.send({id, token});
+  } catch(e) {
+    res.status(400).send({error: 'email exists or db error', detail: e.message});
+  }
+});
+
+app.post('/api/auth/login', async (req,res) => {
+  const {email,password} = req.body;
+  const user = await db('users').where({email}).first();
+  if(!user) return res.status(401).send({error:'invalid'});
+  const ok = await bcrypt.compare(password, user.password_hash);
+  if(!ok) return res.status(401).send({error:'invalid'});
+  const token = jwt.sign({id:user.id,role:user.role}, JWT_SECRET, {expiresIn:'7d'});
+  res.send({token, user:{id:user.id,name:user.name,email:user.email,role:user.role}});
+});
+
+app.get('/api/shops', async (req,res) => {
+  const shops = await db('shops').select();
+  res.send(shops);
+});
+
+app.post('/api/orders', authMiddleware, async (req,res) => {
+  const {shop_id, items, total_price, scheduled_at, address} = req.body;
+  const [id] = await db('orders').insert({
+    client_id: req.user.id,
+    shop_id,
+    items: JSON.stringify(items||[]),
+    total_price: total_price || 0,
+    scheduled_at: scheduled_at || null
+  });
+  const order = await db('orders').where({id}).first();
+  res.send(order);
+});
+
+app.get('/api/orders/available', authMiddleware, async (req,res) => {
+  // only couriers can call
+  if(req.user.role !== 'courier') return res.status(403).send({error:'not courier'});
+  const orders = await db('orders').where({status:'new'}).select();
+  res.send(orders);
+});
+
+app.post('/api/orders/:id/accept', authMiddleware, async (req,res) => {
+  if(req.user.role !== 'courier') return res.status(403).send({error:'not courier'});
+  const id = req.params.id;
+  await db('orders').where({id}).update({status:'accepted'});
+  res.send({ok:true});
+});
+
+app.post('/api/orders/:id/status', authMiddleware, async (req,res) => {
+  const {status} = req.body;
+  const id = req.params.id;
+  await db('orders').where({id}).update({status});
+  const order = await db('orders').where({id}).first();
+  res.send(order);
+});
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, ()=> console.log('Server started on',PORT));
